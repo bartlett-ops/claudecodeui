@@ -76,7 +76,7 @@ function createRuntime(input: {
   aborts?: string[];
   hasRuntime?: boolean;
   hasBackgroundWork?: (sessionId: string) => boolean;
-  onRun?: (writer: FakeWriter) => void | Promise<void>;
+  onRun?: (writer: FakeWriter, command: string) => void | Promise<void>;
 } = {}) {
   let releaseRun: (() => void) | null = null;
   const runtime = {
@@ -84,7 +84,7 @@ function createRuntime(input: {
     hasBackgroundWork: input.hasBackgroundWork ?? (() => false),
     run: async (provider: string, command: string, options: Record<string, unknown>, writer: FakeWriter) => {
       input.runs?.push({ provider, command, options });
-      await input.onRun?.(writer);
+      await input.onRun?.(writer, command);
     },
     abort: async (_provider: string, sessionId: string) => {
       input.aborts?.push(sessionId);
@@ -133,6 +133,26 @@ async function waitUntil(predicate: () => boolean): Promise<void> {
     await new Promise((resolve) => setImmediate(resolve));
   }
   assert.fail('condition was never met');
+}
+
+const CONTINUE_DELAY_MS = 5_000;
+
+/**
+ * Dispatches due resumes with setTimeout mocked, moving time past the pause
+ * between `/compact` and `continue` until the attempt has resolved.
+ */
+async function dispatchAndSettle(runtime: never, now: Date): Promise<number> {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const started = await dispatchDueAutoResumes(runtime, now);
+    await waitUntil(() => {
+      mock.timers.tick(CONTINUE_DELAY_MS);
+      return latestRow().status !== 'sending';
+    });
+    return started;
+  } finally {
+    mock.timers.reset();
+  }
 }
 
 test('a hit with the setting off records nothing', async () => {
@@ -220,7 +240,7 @@ test('a hit during a sending attempt increments attempts; the fourth is recorded
   });
 });
 
-test('a due resume is sent as continue with origin auto-resume', async () => {
+test('a due resume sends /compact, then continue, with origin auto-resume', async () => {
   await withIsolatedDatabase(async ({ userId }) => {
     initializeAutoResume();
     const userRuns: string[] = [];
@@ -233,13 +253,14 @@ test('a due resume is sent as continue with origin auto-resume', async () => {
     assert.ok(row);
 
     const runs: RunCall[] = [];
-    assert.equal(await dispatchDueAutoResumes(createRuntime({ runs }).runtime, now), 1);
-    await waitUntil(() => latestRow().status !== 'sending');
+    assert.equal(await dispatchAndSettle(createRuntime({ runs }).runtime, now), 1);
 
-    assert.equal(runs.length, 1);
-    assert.equal(runs[0].command, 'continue');
-    assert.equal(runs[0].options.model, 'opus');
-    assert.equal(runs[0].options.effort, 'high');
+    assert.deepEqual(runs.map((run) => run.command), ['/compact', 'continue']);
+    for (const run of runs) {
+      assert.equal(run.options.model, 'opus');
+      assert.equal(run.options.effort, 'high');
+    }
+    assert.equal(latestRow().status, 'done');
     assert.deepEqual(userRuns, []);
   });
 });
@@ -256,11 +277,13 @@ test('a resume repeats the stopped run\'s tool settings and skipPermissions', as
     assert.deepEqual(JSON.parse(row.options), { model: 'opus', toolsSettings, skipPermissions: true });
 
     const runs: RunCall[] = [];
-    assert.equal(await dispatchDueAutoResumes(createRuntime({ runs }).runtime, now), 1);
-    await waitUntil(() => latestRow().status !== 'sending');
+    assert.equal(await dispatchAndSettle(createRuntime({ runs }).runtime, now), 1);
 
-    assert.deepEqual(runs[0].options.toolsSettings, toolsSettings);
-    assert.equal(runs[0].options.skipPermissions, true);
+    assert.equal(runs.length, 2);
+    for (const run of runs) {
+      assert.deepEqual(run.options.toolsSettings, toolsSettings);
+      assert.equal(run.options.skipPermissions, true);
+    }
   });
 });
 
@@ -295,7 +318,7 @@ test('a run that completes without a new hit marks the row done', async () => {
     const { runtime } = createRuntime({
       onRun: (writer) => { writer.send({ kind: 'text', content: 'carrying on' }); },
     });
-    await attemptResume(row, runtime);
+    await attemptResume(row, runtime, 0);
     assert.equal(latestRow().status, 'done');
   });
 });
@@ -307,7 +330,7 @@ test('a run that reports a new hit leaves the replacement pending', async () => 
     const { runtime } = createRuntime({
       onRun: (writer) => { writer.reportUsageLimit(Date.now() + HOUR_MS); },
     });
-    await attemptResume(row, runtime);
+    await attemptResume(row, runtime, 0);
 
     const active = autoResumesDb.getActiveForSession(SESSION_ID);
     assert.ok(active);
@@ -317,35 +340,99 @@ test('a run that reports a new hit leaves the replacement pending', async () => 
   });
 });
 
-test('a run with no output for two minutes is aborted and marked failed', async () => {
+for (const { silent, reason } of [
+  { silent: '/compact', reason: 'No response while compacting.' },
+  { silent: 'continue', reason: 'No response after resuming.' },
+]) {
+  test(`a ${silent} run with no output for two minutes is aborted and marked failed`, async () => {
+    await withIsolatedDatabase(async ({ userId }) => {
+      const row = await claimedRow(userId);
+      const aborts: string[] = [];
+      const runs: RunCall[] = [];
+      const fake = createRuntime({
+        runs,
+        aborts,
+        onRun: (_writer, command) => (command === silent ? fake.holdUntilAborted() : undefined),
+      });
+
+      mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        const attempt = attemptResume(row, fake.runtime, 0);
+        await waitUntil(() => {
+          // Moves past the zero-length pause until the silent run is reached.
+          mock.timers.tick(0);
+          return runs.at(-1)?.command === silent;
+        });
+        // Let the run reach the runtime before time moves on.
+        await new Promise((resolve) => setImmediate(resolve));
+        mock.timers.tick(119_000);
+        assert.deepEqual(aborts, []);
+        mock.timers.tick(1_000);
+        await attempt;
+      } finally {
+        mock.timers.reset();
+      }
+
+      assert.deepEqual(aborts, [SESSION_ID]);
+      assert.equal(latestRow().status, 'failed');
+      assert.equal(latestRow().failure_reason, reason);
+    });
+  });
+}
+
+test('a failed compaction still sends continue', async () => {
+  await withIsolatedDatabase(async ({ userId }) => {
+    initializeAutoResume();
+    const row = await claimedRow(userId);
+    const runs: RunCall[] = [];
+    const { runtime } = createRuntime({
+      runs,
+      onRun: (writer, command) => {
+        writer.send(command === '/compact'
+          ? { kind: 'error', content: 'Not enough messages to compact.' }
+          : { kind: 'text', content: 'carrying on' });
+      },
+    });
+    await attemptResume(row, runtime, 0);
+    assert.deepEqual(runs.map((run) => run.command), ['/compact', 'continue']);
+    assert.equal(latestRow().status, 'done');
+  });
+});
+
+test('a compaction that hits the limit again does not send continue', async () => {
+  await withIsolatedDatabase(async ({ userId }) => {
+    initializeAutoResume();
+    const row = await claimedRow(userId);
+    const runs: RunCall[] = [];
+    const { runtime } = createRuntime({
+      runs,
+      onRun: (writer) => { writer.reportUsageLimit(Date.now() + HOUR_MS); },
+    });
+    await attemptResume(row, runtime, 0);
+    assert.deepEqual(runs.map((run) => run.command), ['/compact']);
+    assert.equal(autoResumesDb.getActiveForSession(SESSION_ID)?.status, 'pending');
+  });
+});
+
+test('a session that turns busy during the pause gets no continue and the row is done', async () => {
   await withIsolatedDatabase(async ({ userId }) => {
     const row = await claimedRow(userId);
-    const aborts: string[] = [];
-    const fake = createRuntime({ aborts, onRun: () => fake.holdUntilAborted() });
-
-    mock.timers.enable({ apis: ['setTimeout'] });
-    try {
-      const attempt = attemptResume(row, fake.runtime);
-      // Let the run reach the runtime before time moves on.
-      await new Promise((resolve) => setImmediate(resolve));
-      mock.timers.tick(119_000);
-      assert.deepEqual(aborts, []);
-      mock.timers.tick(1_000);
-      await attempt;
-    } finally {
-      mock.timers.reset();
-    }
-
-    assert.deepEqual(aborts, [SESSION_ID]);
-    assert.equal(latestRow().status, 'failed');
-    assert.equal(latestRow().failure_reason, 'No response after resuming.');
+    const runs: RunCall[] = [];
+    const { runtime } = createRuntime({
+      runs,
+      // Busy once the compaction has run: the user started their own turn.
+      hasBackgroundWork: () => runs.length > 0,
+    });
+    await attemptResume(row, runtime, 0);
+    assert.deepEqual(runs.map((run) => run.command), ['/compact']);
+    assert.equal(latestRow().status, 'done');
   });
 });
 
 test('a run that cannot start marks the row failed with the reason', async () => {
   await withIsolatedDatabase(async ({ userId }) => {
     const row = await claimedRow(userId);
-    await attemptResume(row, createRuntime({ hasRuntime: false }).runtime);
+    await attemptResume(row, createRuntime({ hasRuntime: false }).runtime, 0);
     assert.equal(latestRow().status, 'failed');
     assert.equal(latestRow().failure_reason, 'Provider "claude" is not available.');
     assert.deepEqual(getAutoResumeStatus(SESSION_ID), {
@@ -409,7 +496,7 @@ test('a resumed run that emits an error message is marked failed with its conten
     const { runtime } = createRuntime({
       onRun: (writer) => { writer.send({ kind: 'error', content: 'SDK exploded' }); },
     });
-    await attemptResume(row, runtime);
+    await attemptResume(row, runtime, 0);
     assert.equal(latestRow().status, 'failed');
     assert.equal(latestRow().failure_reason, 'SDK exploded');
   });

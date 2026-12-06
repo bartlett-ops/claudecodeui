@@ -15,6 +15,10 @@ const MAX_ATTEMPTS = 3;
 const MAX_BUSY_WAIT_MS = 60 * 60 * 1000;
 /** How long a resumed run may stay silent before it is treated as not having responded. */
 const NO_RESPONSE_TIMEOUT_MS = 120_000;
+/** Sent first, so the resumed session does not start near its context limit. */
+const COMPACT_MESSAGE = '/compact';
+/** Pause between the compaction ending and `continue` being sent. */
+const CONTINUE_DELAY_MS = 5_000;
 const RESUME_MESSAGE = 'continue';
 
 /**
@@ -136,13 +140,24 @@ export function recordUsageLimitHit(hit: ChatUsageLimitHit, now: Date = new Date
   return trackHit(hit.sessionId, recordHit(hit, now));
 }
 
+type ResumeTurnOutcome = {
+  /** Whether the turn reached the provider at all. */
+  started: boolean;
+  /** Why the turn failed, or `null` when it completed cleanly. */
+  failure: string | null;
+  /** The run stayed silent and was aborted by the watchdog. */
+  noResponse: boolean;
+};
+
 /**
- * Sends `continue` for a claimed (`sending`) row and records the outcome.
- *
- * Consumer: this module's `dispatchDueAutoResumes`; exported so tests can drive
- * one attempt and await it.
+ * Sends one message of a resume to the session and waits for its run to end,
+ * aborting it if it stays silent for `NO_RESPONSE_TIMEOUT_MS`.
  */
-export async function attemptResume(row: AutoResumeRow, runtime: ProviderRuntimeGateway): Promise<void> {
+async function sendResumeTurn(
+  row: AutoResumeRow,
+  content: string,
+  runtime: ProviderRuntimeGateway,
+): Promise<ResumeTurnOutcome> {
   const sessionId = row.session_id;
   let noResponse = false;
 
@@ -166,13 +181,12 @@ export async function attemptResume(row: AutoResumeRow, runtime: ProviderRuntime
   }, NO_RESPONSE_TIMEOUT_MS);
   timer.unref?.();
 
-  let failure: string | null;
   try {
     const turn = runDetachedChatTurn(
       {
         sessionId,
         userId: row.user_id,
-        content: RESUME_MESSAGE,
+        content,
         options: readOptions(row.options),
         // Not user activity: must not cancel the resume it belongs to. No
         // interruptActiveRun — the dispatcher only gets here when idle.
@@ -186,28 +200,90 @@ export async function attemptResume(row: AutoResumeRow, runtime: ProviderRuntime
     const run = chatRunRegistry.getRun(sessionId);
     const result = await turn;
     // A runtime reports a failed turn as an `error` message and resolves.
-    failure = result.started
-      ? result.error ?? run?.writer.getEmittedError() ?? null
-      : result.error ?? 'The session was unavailable when this was due.';
+    return {
+      started: result.started,
+      failure: result.started
+        ? result.error ?? run?.writer.getEmittedError() ?? null
+        : result.error ?? 'The session was unavailable when this was due.',
+      noResponse,
+    };
   } catch (error) {
-    failure = errorMessage(error);
+    return { started: false, failure: errorMessage(error), noResponse };
   } finally {
     clearTimeout(timer);
   }
+}
 
-  // A new limit hit reported by this run may still be being recorded.
+/**
+ * Whether the claimed row is still this attempt's to resolve. A row that was
+ * replaced (a new limit hit) or otherwise resolved meanwhile is left alone.
+ */
+function isStillSending(row: AutoResumeRow): boolean {
+  const current = autoResumesDb.getLatestForSession(row.session_id);
+  return current?.id === row.id && current.status === 'sending';
+}
+
+/**
+ * Resumes a claimed (`sending`) row: sends `/compact` so the session restarts
+ * with a small context, waits `continueDelayMs`, then sends `continue`, and
+ * records the outcome. A compaction that fails for any reason other than a new
+ * limit hit or silence does not stop the `continue`: picking the work back up is
+ * the point, compacting only helps it.
+ *
+ * Consumer: this module's `dispatchDueAutoResumes`; exported so tests can drive
+ * one attempt and await it (and shorten the delay).
+ */
+export async function attemptResume(
+  row: AutoResumeRow,
+  runtime: ProviderRuntimeGateway,
+  continueDelayMs: number = CONTINUE_DELAY_MS,
+): Promise<void> {
+  const sessionId = row.session_id;
+
+  const compact = await sendResumeTurn(row, COMPACT_MESSAGE, runtime);
+  // A new limit hit reported by the compaction may still be being recorded.
   await settleHitsInFlight(sessionId);
-
-  // No await between this read and the write: a row that was replaced (a new
-  // limit hit) or otherwise resolved meanwhile is left alone.
-  const current = autoResumesDb.getLatestForSession(sessionId);
-  if (current?.id !== row.id || current.status !== 'sending') {
+  if (!isStillSending(row)) {
     return;
   }
-  if (noResponse) {
+  if (!compact.started) {
+    autoResumesDb.markFailed(row.id, compact.failure ?? 'The session was unavailable when this was due.');
+    return;
+  }
+  if (compact.noResponse) {
+    autoResumesDb.markFailed(row.id, 'No response while compacting.');
+    return;
+  }
+  if (compact.failure) {
+    console.warn('[AutoResume] Compacting before the resume failed; continuing anyway', {
+      sessionId,
+      error: compact.failure,
+    });
+  }
+
+  // Gives the compaction time to settle before the next turn is queued.
+  await new Promise<void>((resolve) => { setTimeout(resolve, continueDelayMs); });
+
+  // No await between these checks and the writes below them.
+  if (!isStillSending(row)) {
+    return;
+  }
+  if (isSessionBusy(sessionId, runtime)) {
+    // The user started their own turn during the pause: they have taken over,
+    // and the compaction already happened.
+    autoResumesDb.markDone(row.id);
+    return;
+  }
+
+  const resume = await sendResumeTurn(row, RESUME_MESSAGE, runtime);
+  await settleHitsInFlight(sessionId);
+  if (!isStillSending(row)) {
+    return;
+  }
+  if (resume.noResponse) {
     autoResumesDb.markFailed(row.id, 'No response after resuming.');
-  } else if (failure) {
-    autoResumesDb.markFailed(row.id, failure);
+  } else if (resume.failure) {
+    autoResumesDb.markFailed(row.id, resume.failure);
   } else {
     autoResumesDb.markDone(row.id);
   }

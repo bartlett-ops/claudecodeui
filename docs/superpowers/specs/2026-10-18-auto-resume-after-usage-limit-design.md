@@ -61,7 +61,7 @@ An `allowed_warning` is not a limit hit and does nothing.
 If auto-continue is on, the server records a pending auto-resume for that session: reset time plus a small slack (a few seconds, so it does not fire before the limit has actually lifted). It is stored in the database, tied to the user and session, and distinguishable from a user-scheduled message (a user's own scheduled messages are never touched, counted or cancelled by this feature). One pending auto-resume per session; a new limit hit replaces it.
 
 ### Sending and checking
-At the due time the server sends `continue` to the session through the same detached-turn path scheduled messages use. It then watches the resulting run and classifies the attempt:
+At the due time the server first sends `/compact` to the session, through the same detached-turn path scheduled messages use, so the resumed session does not start near its context limit. Once the compaction ends it waits a few seconds (5 s), then sends `continue` the same way. A compaction that hits the limit again or stays silent ends the attempt as below; one that fails for any other reason still gets the `continue`. If the user starts their own turn during the pause, `continue` is not sent and the auto-resume is done. The server then watches the `continue` run and classifies the attempt:
 
 - **Resumed:** the run started and produced assistant output without a new `rejected` limit event. The auto-resume is done, and the attempt counter for the session resets once that turn completes normally.
 - **Limit again:** the run ends on a new usage limit. The server reads the new `resetsAt` and schedules another auto-resume. This counts as another attempt.
@@ -95,7 +95,7 @@ At the due time the server sends `continue` to the session through the same deta
 ## Decisions the user made
 
 - The server does the waiting; no browser dependence.
-- The resume message is plain `continue`.
+- The resume is `/compact`, then, a few seconds after it finishes, plain `continue`.
 - Reuse the existing Claude setting `autoContinueAtUsageLimit`.
 - Add a UI toggle, left of the clock button.
 - The server verifies the session resumed, handles a repeat limit, and has a failsafe against endless retries.
