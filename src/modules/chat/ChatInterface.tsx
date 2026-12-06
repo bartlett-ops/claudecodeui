@@ -17,6 +17,8 @@ import type {
   SessionNavigationOptions,
 } from '@/shared/types';
 import { useChatProviderState } from '@/modules/chat/hooks/useChatProviderState';
+import { useAutoResume } from '@/modules/chat/composer/useAutoResume';
+import { getAutoResumePlaceholder } from '@/modules/chat/utils/autoResumeText';
 import { useScheduledMessages } from '@/modules/chat/composer/useScheduledMessages';
 import { useChatSessionState } from '@/modules/chat/hooks/useChatSessionState';
 import { useChatRealtimeHandlers } from '@/modules/chat/hooks/useChatRealtimeHandlers';
@@ -374,6 +376,14 @@ function ChatInterface({
 
   const { scheduledMessages, schedule: scheduleMessage, cancel: cancelScheduledMessage } =
     useScheduledMessages(currentSessionId || selectedSession?.id || null);
+  const {
+    status: autoResumeStatus,
+    setEnabled: setAutoResumeEnabled,
+    cancel: cancelAutoResume,
+  } = useAutoResume(currentSessionId || selectedSession?.id || null, provider);
+  // Shown as the input placeholder (a waiting resume's time, or why one gave up),
+  // so the user reads it where they would type.
+  const autoResumePlaceholder = getAutoResumePlaceholder(autoResumeStatus, t);
 
   /**
    * Hands the composer's current text to the server to send later, and clears
@@ -557,6 +567,17 @@ function ChatInterface({
           onCancelEditMessage={cancelEditMessage}
           scheduledMessages={scheduledMessages}
           onScheduleMessage={handleScheduleMessage}
+          autoResumeStatus={autoResumeStatus}
+          onSetAutoResume={(enabled) => {
+            void setAutoResumeEnabled(enabled).then((ok) => {
+              if (!ok) console.error('Auto-resume setting was not changed.');
+            });
+          }}
+          onCancelAutoResume={() => {
+            void cancelAutoResume().then((ok) => {
+              if (!ok) console.error('Auto-resume was not cancelled.');
+            });
+          }}
           onCancelScheduledMessage={cancelScheduledMessage}
           slashCommandsCount={slashCommandsCount}
           onToggleCommandMenu={handleToggleCommandMenu}
@@ -602,7 +623,7 @@ function ChatInterface({
           onTextareaInput={handleTextareaInput}
           isInputFocused={isInputFocused}
           onInputFocusChange={handleInputFocusChange}
-          placeholder={t('input.placeholder', { provider: selectedProviderLabel })}
+          placeholder={autoResumePlaceholder ?? t('input.placeholder', { provider: selectedProviderLabel })}
           isTextareaExpanded={isTextareaExpanded}
           sendByCtrlEnter={sendByCtrlEnter}
         />
